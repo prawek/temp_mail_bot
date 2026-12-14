@@ -1,25 +1,15 @@
-import os
-import random
-import string
-import logging
 import html
-from aiogram import Bot, Dispatcher, F, types
+
+from aiogram import Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-import httpx
+from aiogram.exceptions import TelegramBadRequest
 
-# Токен безопасно берется из переменных окружения
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_URL = "https://api.mail.tm"
+from mail_api import MailError, get_message, get_messages, get_token, register_mailbox
 
-# Временная "база данных" в оперативной памяти (user_id -> {"address": "...", "token": "..."})
 users_db = {}
-
-if not BOT_TOKEN:
-    logging.error("Переменная окружения BOT_TOKEN не задана!")
-bot = Bot(token=BOT_TOKEN or "dummy_token")
 dp = Dispatcher()
 
 
@@ -29,56 +19,13 @@ class LoginState(StatesGroup):
     waiting_for_password = State()
 
 
-# --- Вспомогательные функции для работы с API Mail.tm ---
-
-async def get_domain():
-    async with httpx.AsyncClient() as client:
-        response = await client.get(f"{API_URL}/domains")
-        data = response.json()
-        return data["hydra:member"][0]["domain"]
-
-
-async def create_account(address, password):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            f"{API_URL}/accounts",
-            json={"address": address, "password": password}
-        )
-        return response.status_code in [200, 201]
-
-
-async def get_token(address, password):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            f"{API_URL}/token",
-            json={"address": address, "password": password}
-        )
-        if response.status_code == 200:
-            return response.json()["token"]
-        return None
-
-
-async def get_messages(token):
-    async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{API_URL}/messages",
-            headers={"Authorization": f"Bearer {token}"}
-        )
-        return response.json().get("hydra:member", [])
-
-
-async def get_message(token, msg_id):
-    async with httpx.AsyncClient() as client:
-        response = await client.get(
-            f"{API_URL}/messages/{msg_id}",
-            headers={"Authorization": f"Bearer {token}"}
-        )
-        return response.json()
-
-
-def generate_random_string(length=10):
-    letters = string.ascii_lowercase + string.digits
-    return ''.join(random.choice(letters) for _ in range(length))
+async def acknowledge(callback, text=None):
+    try:
+        await callback.answer(text, show_alert=bool(text))
+    except TelegramBadRequest:
+        # После холодного старта Telegram может уже не принимать ответ на кнопку.
+        if text:
+            await callback.message.answer(text, reply_markup=main_menu())
 
 
 # --- Клавиатуры ---
@@ -101,17 +48,20 @@ def cancel_menu():
 # --- Обработчики команд и событий Telegram ---
 
 @dp.message(Command("start"))
-async def cmd_start(message: types.Message):
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
     await message.answer(
-        "👋 Привет! Я бот для работы с временной почтой.\n\n"
+        "👋 Привет! Я бот для работы с временной почтой https://mail.tm.\n\n"
         "Выберите нужное действие:",
-        reply_markup=main_menu()
+        reply_markup=main_menu(),
+        disable_web_page_preview=True
     )
 
 
 # Обработчик отмены любого действия (FSM)
 @dp.callback_query(F.data == "cancel_action")
 async def process_cancel(callback: types.CallbackQuery, state: FSMContext):
+    await acknowledge(callback)
     await state.clear()
     await callback.message.edit_text(
         "🚫 Действие отменено.",
@@ -123,36 +73,35 @@ async def process_cancel(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "create_mail")
 async def process_create_mail(callback: types.CallbackQuery):
+    await acknowledge(callback)
     await callback.message.edit_text("⏳ Генерирую адрес и регистрирую ящик...")
-
     try:
-        domain = await get_domain()
-        username = generate_random_string(8)
-        password = generate_random_string(12)
-        address = f"{username}@{domain}"
+        address, password, token = await register_mailbox()
+    except MailError as exc:
+        await callback.message.edit_text(f"❌ {exc}", reply_markup=main_menu())
+        return
 
-        if await create_account(address, password):
-            token = await get_token(address, password)
-            users_db[callback.from_user.id] = {"address": address, "token": token}
+    if token:
+        users_db[callback.from_user.id] = {"address": address, "token": token}
+        status = "✅ Ваш новый почтовый ящик готов!"
+    else:
+        status = "⚠️ Ящик создан, но войти не удалось. Войдите вручную позже."
 
-            await callback.message.edit_text(
-                f"✅ <b>Ваш новый почтовый ящик готов!</b>\n\n"
-                f"📧 <b>Адрес:</b> <code>{address}</code>\n"
-                f"🔑 <b>Пароль:</b> <code>{password}</code>\n\n"
-                f"<i>⚠️ Обязательно сохраните пароль, чтобы войти в ящик позже!</i>",
-                parse_mode="HTML",
-                reply_markup=main_menu()
-            )
-        else:
-            await callback.message.edit_text("❌ Ошибка при создании ящика.", reply_markup=main_menu())
-    except Exception as e:
-        await callback.message.edit_text(f"❌ Произошла ошибка: {e}", reply_markup=main_menu())
+    await callback.message.edit_text(
+        f"<b>{status}</b>\n\n"
+        f"📧 <b>Адрес:</b> <code>{html.escape(address)}</code>\n"
+        f"🔑 <b>Пароль:</b> <code>{password}</code>\n\n"
+        "<i>Сохраните адрес и пароль для повторного входа.</i>",
+        parse_mode="HTML",
+        reply_markup=main_menu()
+    )
 
 
 # === БЛОК АВТОРИЗАЦИИ (ВХОДА) ===
 
 @dp.callback_query(F.data == "login_mail")
 async def process_login_start(callback: types.CallbackQuery, state: FSMContext):
+    await acknowledge(callback)
     await callback.message.edit_text(
         "Введите адрес вашей почты (например, <code>example@domain.com</code>):",
         parse_mode="HTML",
@@ -163,11 +112,14 @@ async def process_login_start(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.message(LoginState.waiting_for_address)
 async def process_login_address(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Пришлите адрес текстом.", reply_markup=cancel_menu())
+        return
     address = message.text.strip()
     await state.update_data(address=address)
 
     await message.answer(
-        f"📧 Адрес: <b>{address}</b>\n\nТеперь введите пароль от ящика:",
+        f"📧 Адрес: <b>{html.escape(address)}</b>\n\nТеперь введите пароль от ящика:",
         parse_mode="HTML",
         reply_markup=cancel_menu()
     )
@@ -176,6 +128,9 @@ async def process_login_address(message: types.Message, state: FSMContext):
 
 @dp.message(LoginState.waiting_for_password)
 async def process_login_password(message: types.Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Пришлите пароль текстом.", reply_markup=cancel_menu())
+        return
     password = message.text.strip()
     user_data = await state.get_data()
     address = user_data["address"]
@@ -187,13 +142,18 @@ async def process_login_password(message: types.Message, state: FSMContext):
 
     msg = await message.answer("⏳ Авторизация...")
 
-    token = await get_token(address, password)
+    await state.clear()
+    try:
+        token = await get_token(address, password)
+    except MailError as exc:
+        await msg.edit_text(f"❌ {exc}", reply_markup=main_menu())
+        return
 
     if token:
         users_db[message.from_user.id] = {"address": address, "token": token}
         await msg.edit_text(
             f"✅ <b>Вы успешно вошли в почту!</b>\n\n"
-            f"Текущий ящик: <code>{address}</code>",
+            f"Текущий ящик: <code>{html.escape(address)}</code>",
             parse_mode="HTML",
             reply_markup=main_menu()
         )
@@ -204,8 +164,6 @@ async def process_login_password(message: types.Message, state: FSMContext):
             reply_markup=main_menu()
         )
 
-    await state.clear()
-
 
 # === БЛОК ПРОВЕРКИ И ЧТЕНИЯ ПИСЕМ ===
 
@@ -213,9 +171,10 @@ async def process_login_password(message: types.Message, state: FSMContext):
 async def process_check_mail(callback: types.CallbackQuery):
     user_data = users_db.get(callback.from_user.id)
     if not user_data:
-        await callback.answer("У вас нет активного ящика. Создайте его или войдите!", show_alert=True)
+        await acknowledge(callback, "У вас нет активного ящика. Создайте его или войдите!")
         return
 
+    await acknowledge(callback)
     await callback.message.edit_text("⏳ Проверяю входящие...")
     token = user_data["token"]
 
@@ -223,7 +182,7 @@ async def process_check_mail(callback: types.CallbackQuery):
         messages = await get_messages(token)
         if not messages:
             await callback.message.edit_text(
-                f"📬 Входящих писем пока нет.\n\nТекущий ящик: <code>{user_data['address']}</code>",
+                f"📬 Входящих писем пока нет.\n\nТекущий ящик: <code>{html.escape(user_data['address'])}</code>",
                 parse_mode="HTML",
                 reply_markup=main_menu()
             )
@@ -233,8 +192,8 @@ async def process_check_mail(callback: types.CallbackQuery):
         text = f"📬 <b>Входящие письма</b> (последние 5):\n\n"
 
         for idx, msg in enumerate(messages[:5]):
-            sender = html.escape(msg['from']['address'])
-            subject = html.escape(msg.get('subject', 'Без темы'))
+            sender = html.escape((msg.get("from") or {}).get("address") or "Неизвестен")
+            subject = html.escape((msg.get("subject") or "Без темы")[:400])
             text += f"{idx + 1}. <b>От:</b> <code>{sender}</code>\n<b>Тема:</b> {subject}\n\n"
             builder.button(text=f"Читать письмо {idx + 1}", callback_data=f"read_{msg['id']}")
 
@@ -242,32 +201,31 @@ async def process_check_mail(callback: types.CallbackQuery):
         builder.adjust(1)
 
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=builder.as_markup())
-    except Exception as e:
-        await callback.message.edit_text(f"❌ Произошла ошибка при получении писем: {e}", reply_markup=main_menu())
+    except MailError as exc:
+        await callback.message.edit_text(f"❌ {exc}", reply_markup=main_menu())
 
 
 @dp.callback_query(F.data.startswith("read_"))
 async def process_read_mail(callback: types.CallbackQuery):
-    msg_id = callback.data.split("_")[1]
+    msg_id = callback.data.split("_", 1)[1]
     user_data = users_db.get(callback.from_user.id)
 
     if not user_data:
-        await callback.answer("Сессия истекла. Войдите в ящик заново.", show_alert=True)
+        await acknowledge(callback, "Сессия истекла. Войдите в ящик заново.")
         return
 
+    await acknowledge(callback)
     await callback.message.edit_text("⏳ Загружаю письмо...")
     try:
         msg = await get_message(user_data["token"], msg_id)
 
-        subject = html.escape(msg.get("subject", "Без темы"))
-        from_email = html.escape(msg.get("from", {}).get("address", "Неизвестен"))
+        subject = html.escape((msg.get("subject") or "Без темы")[:400])
+        from_email = html.escape((msg.get("from") or {}).get("address") or "Неизвестен")
 
-        raw_body = msg.get("text", "")
-        body = html.escape(
-            raw_body) if raw_body else "<i>Текст отсутствует (возможно, письмо только в HTML-формате).</i>"
-
-        if len(body) > 3000:
-            body = body[:3000] + "\n\n...[ТЕКСТ ОБРЕЗАН]..."
+        raw_body = msg.get("text") or ""
+        body = html.escape(raw_body[:3000]) if raw_body else "<i>Текст письма отсутствует.</i>"
+        if len(raw_body) > 3000:
+            body += "\n\n...[ТЕКСТ ОБРЕЗАН]..."
 
         text = (
             f"📨 <b>От:</b> <code>{from_email}</code>\n"
@@ -280,12 +238,13 @@ async def process_read_mail(callback: types.CallbackQuery):
         builder.button(text="🔙 К списку писем", callback_data="check_mail")
 
         await callback.message.edit_text(text, parse_mode="HTML", reply_markup=builder.as_markup())
-    except Exception as e:
-        await callback.message.edit_text(f"❌ Ошибка загрузки письма: {e}", reply_markup=main_menu())
+    except MailError as exc:
+        await callback.message.edit_text(f"❌ {exc}", reply_markup=main_menu())
 
 
 @dp.callback_query(F.data == "back_to_main")
 async def process_back(callback: types.CallbackQuery):
+    await acknowledge(callback)
     await callback.message.edit_text(
         "👋 Вы вернулись в главное меню.\n\nВыберите действие ниже:",
         reply_markup=main_menu()
